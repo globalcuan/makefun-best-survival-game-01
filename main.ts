@@ -16,11 +16,77 @@ import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier } from './vendor/makefun-game.ts';
+import { buildDossier, canonicalJson } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// ---- WRECKLIGHT metadata: what the game is, written into the dossier by hand ----
+// buildDossier composes the dossier's text from game/ alone, so on its own a reader learns which
+// files the game is made of but not what the game is. This block names the game, its tagline, how
+// to play it, and what each of the four screenshots shows. It is appended to the dossier's text as
+// one more Markdown section, so the dossier keeps its shape: same schema, same cover, same images,
+// still a single text string. The section's bytes are held back from the text cap before
+// buildDossier runs, so the finished text still fits text_max_bytes.
+const GAME_META = {
+  title: 'WRECKLIGHT',
+  tagline: 'The Kestrel is gone. The tide is rising. See the dawn.',
+  howToPlay: 'WASD to move, E to gather, C to craft, F to eat, click or Space to strike.',
+  captions: [
+    'Dawn breaks over the wreck of the Kestrel: the title screen.',
+    'Daylight on the beach: gathering driftwood, stone and kelp.',
+    'The campfire lit and the palisade standing before nightfall.',
+    'Night falls, and the dusk crabs close in on the fire.',
+  ],
+} as const;
+
+/** The WRECKLIGHT section appended to the dossier text, in the same Markdown style the sources use. */
+function gameMetaSection(meta: typeof GAME_META): string {
+  const screenshots = meta.captions.map((caption, i) => `  ${i + 1}. ${caption}`);
+  return [
+    '## WRECKLIGHT',
+    '',
+    `Title: ${meta.title}`,
+    `Tagline: ${meta.tagline}`,
+    '',
+    `How to play: ${meta.howToPlay}`,
+    '',
+    'The screenshots, in name order (the first is the cover):',
+    ...screenshots,
+    '',
+  ].join('\n');
+}
+
+/**
+ * The end-of-run summary, printed to stdout once the dossier is written: the game's title, each
+ * screenshot's file name and byte size (the real files in screenshots/, in the same name order the
+ * dossier lists them), and the byte size of dossier.json. It only reads what was written, so it
+ * changes nothing about the dossier itself.
+ */
+function printRunSummary(dir: string): void {
+  const lines = [GAME_META.title, 'screenshots:'];
+  const shotsDir = join(dir, 'screenshots');
+  let names: string[] = [];
+  try {
+    names = readdirSync(shotsDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && !e.name.startsWith('.'))
+      .map((e) => e.name)
+      .sort();
+  } catch {
+    // The dossier was written, so screenshots/ was readable a moment ago; keep the summary short if it changed.
+  }
+  for (const name of names) lines.push(`  ${name} (${lstatSync(join(shotsDir, name)).size} bytes)`);
+  lines.push(`  dossier.json (${lstatSync(join(dir, 'dossier.json')).size} bytes)`);
+  console.log(lines.join('\n'));
+}
+
+/** buildDossier's bytes with our metadata section added to the text; keys re-sorted so the dossier stays canonical JSON. */
+function withGameMeta(dossier: Uint8Array, section: string): Uint8Array {
+  const doc = JSON.parse(Buffer.from(dossier).toString('utf8')) as { text: string } & Record<string, unknown>;
+  doc.text = `${doc.text.replace(/\n+$/, '\n')}\n${section}`;
+  return new Uint8Array(Buffer.from(canonicalJson(doc), 'utf8'));
+}
 
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
@@ -38,11 +104,16 @@ const caps: DossierCaps = {
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
+// The metadata section is authored text, not source, so its bytes come out of the text room buildDossier can use.
+const metaSection = gameMetaSection(GAME_META);
+const textRoom = caps.text_max_bytes - Buffer.byteLength(metaSection);
+const dossierCaps: DossierCaps = textRoom > 0 ? { ...caps, text_max_bytes: textRoom } : caps;
 try {
   writeFileSync(
     join(out, 'dossier.json'),
-    buildDossier(out, caps),
+    withGameMeta(buildDossier(out, dossierCaps), metaSection),
   );
+  printRunSummary(out);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
